@@ -15,6 +15,7 @@ import logging
 from bot.app import BotApp
 from bot.dispatcher import Dispatcher
 from bot.handlers import build_router
+from bot.storage import StorageChannelError
 from bot.telegram import build_client
 from container import Container
 from core.config import Settings, get_settings
@@ -41,6 +42,12 @@ async def run_bot(container: Container, settings: Settings) -> None:
         await client.start(bot_token=settings.bot_token)
         app.username = (await client.get_me()).username or ""
         log.info("bot started as @%s", app.username)
+        try:
+            await asyncio.wait_for(app.storage.peer(), timeout=8)
+        except StorageChannelError as error:
+            log.warning("storage channel unavailable: %s", error)
+        except Exception as error:
+            log.warning("could not check storage channel at startup: %s", error)
         try:
             await client.catch_up()  # answer what arrived while we were down
         except Exception:  # noqa: BLE001 - best effort; never block startup on it

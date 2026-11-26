@@ -11,6 +11,7 @@ from bot.keyboards import Btn
 from bot.media import MediaRef, extract_media
 from bot.router import Context, Router
 from bot.states import State
+from bot.storage import STORAGE_PEER_ERRORS, STORAGE_POST_ERRORS, StorageChannelError
 from core.clock import utcnow
 from schemas.link import count_types
 
@@ -42,20 +43,30 @@ async def _store(ctx: Context, messages: list[Message]) -> None:
     if None in refs:
         await ctx.reply(texts.UPLOAD_ALBUM_UNSUPPORTED if len(messages) > 1 else texts.UPLOAD_UNSUPPORTED)
         return
-    storage = app.settings.storage_channel_id
-    if not storage:
-        await ctx.reply(texts.UPLOAD_NO_STORAGE)
-        return
     uploads, limit = app.container.uploads, app.settings.upload_max_files
     generation = ctx.data.get("generation")
     if len(await uploads.items(ctx.user_id, generation)) + len(refs) > limit:
         await ctx.reply(texts.UPLOAD_TOO_MANY.format(limit=limit), buttons=keyboards.UPLOAD_SESSION)
         return
     try:
-        forwarded = await app.client.forward_messages(storage, messages)
+        peer = await app.storage.peer()
+        try:
+            forwarded = await app.client.forward_messages(peer, messages)
+        except STORAGE_PEER_ERRORS:
+            app.storage.invalidate(peer)
+            raise
+        if len(forwarded) != len(messages) or any(copy is None for copy in forwarded):
+            log.warning("Telegram did not return a storage copy for every uploaded file")
+            await ctx.reply(texts.UPLOAD_STORE_FAILED, buttons=keyboards.UPLOAD_SESSION)
+            return
+    except (StorageChannelError, *STORAGE_PEER_ERRORS, *STORAGE_POST_ERRORS) as error:
+        log.warning("storage channel unavailable: %s", error)
+        message = texts.UPLOAD_STORAGE_ADMIN if app.container.users.is_owner(ctx.user_id) else texts.UPLOAD_STORAGE_UNAVAILABLE
+        await ctx.reply(message, buttons=keyboards.UPLOAD_SESSION)
+        return
     except Exception:
         log.exception("forwarding to the storage channel failed")
-        await ctx.reply(texts.UPLOAD_STORE_FAILED)
+        await ctx.reply(texts.UPLOAD_STORE_FAILED, buttons=keyboards.UPLOAD_SESSION)
         return
     added = await uploads.add(
         ctx.user_id, [ref.stored_as(copy.id) for ref, copy in zip(refs, forwarded, strict=True)],

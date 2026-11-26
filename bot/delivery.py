@@ -9,6 +9,7 @@ from telethon.errors import FileReferenceEmptyError, FileReferenceExpiredError, 
 from telethon.tl.custom import Message
 from telethon.tl.types import InputDocument, InputPhoto
 
+from bot.storage import STORAGE_PEER_ERRORS, StorageChannel
 from core.enums import MediaType
 from schemas.link import LinkDTO, MediaDTO
 from services.links import LinkService
@@ -22,10 +23,10 @@ class DeliveryError(RuntimeError):
 
 
 class LinkDelivery:
-    def __init__(self, client: TelegramClient, links: LinkService, *, storage_channel_id: int) -> None:
+    def __init__(self, client: TelegramClient, links: LinkService, *, storage: StorageChannel) -> None:
         self._client = client
         self._links = links
-        self._storage_channel_id = storage_channel_id
+        self._storage = storage
 
     async def send(
         self, chat_id: int, link: LinkDTO, caption: str, *,
@@ -81,11 +82,12 @@ class LinkDelivery:
         return list(await self._client.send_file(chat_id, media, caption=[caption] * len(media)))
 
     async def _refresh(self, link: LinkDTO, items: list[MediaDTO]) -> list[MediaDTO]:
-        if not self._storage_channel_id:
-            raise DeliveryError("storage channel is not configured")
-        messages = await self._client.get_messages(
-            self._storage_channel_id, ids=[item.storage_message_id for item in items]
-        )
+        peer = await self._storage.peer()
+        try:
+            messages = await self._client.get_messages(peer, ids=[item.storage_message_id for item in items])
+        except STORAGE_PEER_ERRORS:
+            self._storage.invalidate(peer)
+            raise
         refreshed = []
         for item, message in zip(items, messages, strict=True):
             source = None

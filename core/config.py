@@ -14,6 +14,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+STORAGE_CHANNEL_EXAMPLE_ID = -1001234567890
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
@@ -34,6 +36,7 @@ class Settings(BaseSettings):
     # Private channel every upload is forwarded to; it keeps a durable copy so an
     # expired Telegram file reference can be refreshed.
     storage_channel_id: int = 0
+    storage_channel_username: str = ""
 
     # ---- PostgreSQL ----
     db_url: str = "postgresql+asyncpg://cutly:cutly@127.0.0.1:25432/cutly"

@@ -9,6 +9,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from telethon import utils
+from telethon.tl.types import InputPeerChannel
 
 os.environ.update(API_ID="1", API_HASH="test", BOT_TOKEN="1:test", ENVIRONMENT="test")
 
@@ -26,7 +28,7 @@ def make_settings(tmp_path: Path, **overrides) -> Settings:
     values = dict(
         environment="test", api_id=1, api_hash="test", bot_token="1:test",
         db_url="sqlite+aiosqlite:///:memory:", backup_dir=tmp_path / "backup",
-        admin_master=1, storage_channel_id=-100500, broadcast_rate_per_second=1000,
+        admin_master=1, storage_channel_id=-1005000000000, broadcast_rate_per_second=1000,
     )
     values.update(overrides)
     return Settings(**values)
@@ -99,6 +101,10 @@ class FakeClient:
         if isinstance(messages, list):
             return [SentMessage(id=next(self._ids), chat_id=chat) for _ in messages]
         return self._record(chat, text="<forward>")
+
+    async def get_input_entity(self, peer):
+        channel_id, _ = utils.resolve_id(peer)
+        return InputPeerChannel(channel_id, 1)
 
     async def edit_message(self, chat, message_id, text):
         self.edits.append((message_id, text))

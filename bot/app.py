@@ -7,6 +7,7 @@ from datetime import datetime
 from telethon import TelegramClient
 
 from bot.delivery import LinkDelivery
+from bot.storage import StorageChannel
 from container import Container
 from core.clock import format_local
 from core.config import Settings
@@ -20,11 +21,13 @@ class BotApp:
     tasks: TaskQueue
     username: str = ""
     delivery: LinkDelivery = field(init=False)
+    storage: StorageChannel = field(init=False)
 
     def __post_init__(self) -> None:
-        self.delivery = LinkDelivery(
-            self.client, self.container.links, storage_channel_id=self.settings.storage_channel_id
+        self.storage = StorageChannel(
+            self.client, self.settings.storage_channel_id, self.settings.storage_channel_username,
         )
+        self.delivery = LinkDelivery(self.client, self.container.links, storage=self.storage)
 
     @property
     def settings(self) -> Settings:
