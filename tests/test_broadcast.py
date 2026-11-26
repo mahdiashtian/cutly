@@ -78,3 +78,29 @@ async def test_cancel_drops_pending_jobs(container):
     scheduled = await _setup(container, scheduled_at=utcnow() + timedelta(days=1))
     assert await container.broadcasts.cancel_active() == 1
     assert (await container.broadcasts.get(scheduled.id)).status is BroadcastStatus.CANCELLED
+
+
+async def test_resume_skips_durable_outcome_and_csv_failure_keeps_success(container):
+    from db.models import Broadcast
+    from worker.jobs.broadcast import retry_reports
+
+    broadcast = await _setup(container)
+    assert await container.broadcasts.claim(broadcast)
+    active = await container.broadcasts.get(broadcast.id)
+    await container.broadcasts.outcome(active, 101, None, skipped=False)
+    async with container.database.sessionmaker() as session, session.begin():
+        (await session.get(Broadcast, broadcast.id)).heartbeat_at = utcnow() - timedelta(hours=1)
+    assert await container.broadcasts.collect_runnable() == [broadcast.id]
+
+    class MissingReportClient(FakeClient):
+        async def send_file(self, *args, **kwargs):
+            raise OSError("temporary send failure")
+
+    client = MissingReportClient()
+    assert await run_broadcast(container, client, broadcast.id)
+    assert sorted(m.chat_id for m in client.sent if m.text == "<copy>") == [ADMIN, 102, 103, 104, 105]
+    done = await container.broadcasts.get(broadcast.id)
+    assert (done.status, done.succeeded) == (BroadcastStatus.COMPLETED, 6)
+    assert list(container.settings.backup_dir.glob("broadcast-*.csv"))
+    await retry_reports(container, FakeClient())
+    assert not list(container.settings.backup_dir.glob("broadcast-*.csv"))

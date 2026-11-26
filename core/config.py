@@ -9,7 +9,9 @@ from __future__ import annotations
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -35,13 +37,13 @@ class Settings(BaseSettings):
 
     # ---- PostgreSQL ----
     db_url: str = "postgresql+asyncpg://cutly:cutly@127.0.0.1:25432/cutly"
-    db_pool_size: int = 10
-    db_max_overflow: int = 20
-    db_pool_timeout: float = 30
-    db_pool_recycle: int = 1800
+    db_pool_size: int = Field(10, gt=0)
+    db_max_overflow: int = Field(20, ge=0)
+    db_pool_timeout: float = Field(30, gt=0)
+    db_pool_recycle: int = Field(1800, ge=-1)
     # asyncpg has no statement timeout by default; a stuck query would hold its
     # connection until restart.
-    db_command_timeout: int = 60
+    db_command_timeout: int = Field(60, gt=0)
     db_echo: bool = False
 
     # ---- Redis ----
@@ -49,50 +51,60 @@ class Settings(BaseSettings):
     # conversations, upload sessions and the Celery queue, so it must not evict.
     redis_cache_url: str = "redis://127.0.0.1:26379/0"
     redis_state_url: str = "redis://127.0.0.1:26380/0"
-    redis_max_connections: int = 64
+    redis_max_connections: int = Field(64, gt=0)
     # Empty means: use the state Redis.
     celery_broker_url: str = ""
 
     # ---- Cache & state lifetimes (seconds) ----
     # Entities are written through on every change; the TTL only bounds the
     # damage of a rare read/write race and keeps cold keys from living forever.
-    cache_ttl_seconds: int = 86_400
+    cache_ttl_seconds: int = Field(300, gt=0)
     # Only a *positive* membership answer is cached (see bot.membership).
-    forced_join_cache_seconds: int = 60
+    forced_join_cache_seconds: int = Field(60, gt=0)
     # An abandoned conversation or upload session expires on its own.
-    conversation_ttl_seconds: int = 86_400
+    conversation_ttl_seconds: int = Field(86_400, gt=0)
     # last_active_at is written at most once per window per user, instead of on
     # every message; broadcast segments only need day-level precision.
-    activity_touch_seconds: int = 300
+    activity_touch_seconds: int = Field(300, gt=0)
 
     # ---- Abuse protection ----
     # Updates one user may send per window; extra ones are dropped (one notice).
-    user_rate_limit: int = 30
-    user_rate_window_seconds: int = 10
+    user_rate_limit: int = Field(30, gt=0)
+    user_rate_window_seconds: int = Field(10, gt=0)
     # Wrong passwords allowed per user and link per window (brute-force guard;
     # it also caps how much scrypt CPU one user can make the bot spend).
-    password_attempts: int = 5
-    password_window_seconds: int = 900
+    password_attempts: int = Field(5, gt=0)
+    password_window_seconds: int = Field(900, gt=0)
 
     # ---- Background workers ----
     # True: ``python main.py`` also starts the Celery worker and beat processes.
     # Set False when they run as separate services (e.g. several worker hosts).
     embedded_workers: bool = True
-    worker_concurrency: int = 4
+    worker_concurrency: int = Field(4, gt=0)
 
     # ---- Features ----
-    delete_after_seconds: int = 30
-    upload_max_files: int = 100
-    broadcast_rate_per_second: float = 15
-    broadcast_page_size: int = 200
+    delete_after_seconds: int = Field(30, gt=0)
+    upload_max_files: int = Field(100, gt=0, le=32768)
+    broadcast_rate_per_second: float = Field(15, gt=0, allow_inf_nan=False)
+    broadcast_page_size: int = Field(200, gt=0, le=1000)
     timezone: str = "Asia/Tehran"
     creator_username: str = ""
 
     # ---- Backups ----
     backup_dir: Path = Path("backup")
-    restore_max_bytes: int = 2 * 1024**3
+    restore_max_bytes: int = Field(2 * 1024**3, gt=0)
     pg_dump_path: str = ""
-    pg_tool_timeout: int = 900
+    pg_restore_path: str = ""
+    pg_tool_timeout: int = Field(900, gt=0)
+
+    @field_validator("timezone")
+    @classmethod
+    def validate_timezone(cls, value: str) -> str:
+        try:
+            ZoneInfo(value)
+        except ZoneInfoNotFoundError as error:
+            raise ValueError("unknown timezone") from error
+        return value
 
     @property
     def broker_url(self) -> str:

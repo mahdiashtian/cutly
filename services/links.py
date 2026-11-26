@@ -3,11 +3,14 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime
 
+from redis.exceptions import RedisError
 from sqlalchemy.exc import IntegrityError
 
 from core.clock import utcnow
 from core.security import hash_password, new_share_code, verify_password
 from repositories.postgres.unit_of_work import UnitOfWorkFactory
+from repositories.redis import keys
+from repositories.redis.base import CacheMiss
 from repositories.redis.caches import LinkCache
 from schemas.link import LinkDTO, LinkSummary, MediaItem
 from schemas.user import UserAccessRow
@@ -27,18 +30,30 @@ class LinkService(Service):
             async with self._uow() as uow:
                 return await uow.links.get_by_code(code)
 
-        async def write_cache(link: LinkDTO | None) -> None:
-            if link is None:
-                await self._cache.set_absent(code)
-            else:
-                await self._cache.set(link)
-
-        return await self._cached(read_cache=lambda: self._cache.get(code), read_db=read_db,
-                                  write_cache=write_cache)
+        return await self._cached(
+            read_cache=lambda: self._cache.get(code), read_db=read_db,
+            read_version=lambda: self._cache.revision(keys.link(code)),
+            write_cache=lambda version, link: self._cache.fill_link(code, version, link),
+        )
 
     async def get_owned(self, code: str, owner_id: int) -> LinkDTO | None:
-        link = await self.get(code)
+        link = await self.current(code)
         return link if link is not None and link.owner_id == owner_id else None
+
+    async def current(self, code: str) -> LinkDTO | None:
+        try:
+            cached = await self._cache.get(code)
+        except (CacheMiss, RedisError):
+            cached = None
+        try:
+            version = await self._cache.revision(keys.link(code)) if cached is None else None
+        except RedisError:
+            version = None
+        async with self._uow() as uow:
+            link = await uow.links.current(code, cached)
+        if cached is None:
+            await self._safe(self._cache.fill_link(code, version, link))
+        return link
 
     async def owned_summary(self, code: str, owner_id: int) -> LinkSummary | None:
         async with self._uow() as uow:
@@ -63,17 +78,22 @@ class LinkService(Service):
     # ---- writes ----
     async def create(
         self, owner_id: int, media: list[MediaItem], *,
-        expires_at: datetime | None, max_downloads: int | None,
+        expires_at: datetime | None, max_downloads: int | None, upload_code: str | None = None,
     ) -> LinkDTO:
         """Persist a link and all of its media in one transaction."""
         for attempt in range(_CODE_ATTEMPTS):
             try:
                 async with self._uow() as uow:
                     link = await uow.links.create(
-                        code=new_share_code(), owner_id=owner_id, expires_at=expires_at,
+                        code=upload_code or new_share_code(), owner_id=owner_id, expires_at=expires_at,
                         max_downloads=max_downloads, media=media,
                     )
             except IntegrityError:
+                if upload_code:
+                    existing = await self.current(upload_code)
+                    if existing and existing.owner_id == owner_id:
+                        return existing
+                    raise
                 # 62**15 codes make a collision astronomically rare, but not impossible.
                 if attempt == _CODE_ATTEMPTS - 1:
                     raise
@@ -104,9 +124,13 @@ class LinkService(Service):
     async def _update(self, link: LinkDTO, **values) -> None:
         async with self._uow() as uow:
             await uow.links.update(link.id, **values)
-            fresh = await uow.links.get_by_code(link.code)
-        if fresh is not None:
-            await self._safe(self._cache.set(fresh))  # write-through
+        async def load():
+            async with self._uow() as uow:
+                return await uow.links.get_by_code(link.code)
+        await self._refresh(
+            self._cache, keys.link(link.code), load,
+            lambda version, fresh: self._cache.fill_link(link.code, version, fresh),
+        )
 
     async def refresh_media_reference(
         self, link: LinkDTO, media_id: int, access_hash: int, file_reference: bytes

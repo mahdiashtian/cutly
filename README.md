@@ -38,9 +38,16 @@ usual defaults:
 To run the background processes yourself (for example on other machines), set
 `EMBEDDED_WORKERS=false` and start them with the commands in `worker/app.py`.
 
-The full database backup in the admin panel uses `pg_dump`; install the
-PostgreSQL 17 client tools on the host or set `PG_DUMP_PATH`. The data-only
-backup needs nothing extra.
+The full database backup uses `pg_dump`. Use client tools that support the
+server version or set `PG_DUMP_PATH`. The restore panel imports Cutly snapshots
+and logical PostgreSQL dumps (SQL COPY, INSERT, custom and tar, including gzip).
+Set `PG_RESTORE_PATH` for archive formats. Use the same or a newer archive client
+than the one that created the archive. See the
+[PostgreSQL archive documentation](https://www.postgresql.org/docs/current/app-pgrestore.html).
+
+Start with a backup before upgrading a deployed bot. Startup can upgrade
+`0001_sqlalchemy`, `0002_redesign` and `0001_initial` databases. Bot and workers
+must use the same database, state Redis and shared `BACKUP_DIR` for restore jobs.
 
 ## Tests
 
@@ -51,8 +58,12 @@ ruff check .
 ```
 
 Tests run on in-memory SQLite and fakeredis, with Telegram faked. To also run the
-PostgreSQL suite, point `CUTLY_TEST_POSTGRES_URL` at an empty, disposable
-database (`postgresql+asyncpg://…`); it drops and recreates the `public` schema.
+PostgreSQL suite, point `CUTLY_TEST_POSTGRES_URL` at a test database server
+(`postgresql+asyncpg://…`) with permission to create databases. The tests
+operate on randomly named databases that they create and drop themselves.
+Cross-major dump tests also take `CUTLY_TEST_POSTGRES_OTHER_URL` and the
+`CUTLY_TEST_PG16_WSL_RUNTIME` / `CUTLY_TEST_PG18_WSL_RUNTIME` test client paths
+on Windows.
 
 ## License
 

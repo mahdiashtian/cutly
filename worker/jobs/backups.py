@@ -1,7 +1,6 @@
 """Backup and restore jobs (they read or rewrite the whole database)."""
 from __future__ import annotations
 
-import asyncio
 import logging
 from pathlib import Path
 
@@ -15,8 +14,6 @@ from repositories.redis.restores import StagedRestore
 from services.restore import RestoreError
 
 log = logging.getLogger(__name__)
-# Lets requests that started just before maintenance mode finish first.
-DRAIN_SECONDS = 2
 
 
 async def _admin_peer(container: Container, admin_id: int):
@@ -25,6 +22,8 @@ async def _admin_peer(container: Container, admin_id: int):
 
 
 async def data_backup(container: Container, client: TelegramClient, admin_id: int) -> None:
+    if not container.users.is_owner(admin_id):
+        return
     peer = await _admin_peer(container, admin_id)
     try:
         path = await container.backups.export_data()
@@ -32,34 +31,29 @@ async def data_backup(container: Container, client: TelegramClient, admin_id: in
         log.exception("data backup failed")
         await client.send_message(peer, texts.DATA_BACKUP_FAILED, buttons=keyboards.ADMIN)
         return
-    try:
-        await client.send_file(peer, path, caption=texts.DATA_BACKUP_CAPTION, buttons=keyboards.ADMIN)
-    finally:
-        path.unlink(missing_ok=True)
+    await client.send_file(peer, path, caption=texts.DATA_BACKUP_CAPTION, buttons=keyboards.ADMIN)
+    path.unlink(missing_ok=True)
 
 
 async def full_backup(container: Container, client: TelegramClient, admin_id: int) -> None:
+    if not container.users.is_owner(admin_id):
+        return
     peer = await _admin_peer(container, admin_id)
-    path = await container.backups.full_dump()
+    try:
+        path = await container.backups.full_dump()
+    except (OSError, TimeoutError):
+        log.exception("full backup failed")
+        path = None
     if path is None:
         await client.send_message(peer, texts.FULL_BACKUP_FAILED, buttons=keyboards.ADMIN)
         return
-    try:
-        await client.send_file(peer, path, caption=texts.FULL_BACKUP_CAPTION, buttons=keyboards.ADMIN)
-    finally:
-        path.unlink(missing_ok=True)
-
-
-async def _move_admin(container: Container, admin_id: int, *, expected: State, to: State) -> bool:
-    """Change the admin's state only if they are still waiting for this job."""
-    conversation = await container.conversations.get(admin_id)
-    if conversation.state != expected.name:
-        return False
-    await container.conversations.set(admin_id, to.name)
-    return True
+    await client.send_file(peer, path, caption=texts.FULL_BACKUP_CAPTION, buttons=keyboards.ADMIN)
+    path.unlink(missing_ok=True)
 
 
 async def stage_restore(container: Container, client: TelegramClient, admin_id: int, upload: str) -> None:
+    if not container.users.is_owner(admin_id):
+        return
     peer = await _admin_peer(container, admin_id)
     try:
         # Synchronous on purpose: it is CPU and disk bound, and this worker
@@ -69,15 +63,16 @@ async def stage_restore(container: Container, client: TelegramClient, admin_id: 
         if not isinstance(error, RestoreError):
             log.exception("staging a restore failed")
         reason = error if isinstance(error, RestoreError) else texts.UNEXPECTED_ERROR
-        await _move_admin(container, admin_id, expected=State.RESTORE_WAITING, to=State.RESTORE_UPLOAD)
-        await client.send_message(peer, texts.RESTORE_INVALID.format(reason=reason), buttons=keyboards.BACK)
+        async with container.operations.operation():
+            if await container.staged_restores.transition(admin_id, upload, State.RESTORE_UPLOAD.name):
+                await client.send_message(peer, texts.RESTORE_INVALID.format(reason=reason), buttons=keyboards.BACK)
         return
     finally:
         Path(upload).unlink(missing_ok=True)
-    if not await _move_admin(container, admin_id, expected=State.RESTORE_WAITING, to=State.RESTORE_CONFIRM):
-        Path(staged.staging_path).unlink(missing_ok=True)  # the admin moved on
-        return
-    await container.staged_restores.put(admin_id, staged)
+    async with container.operations.operation():
+        if not await container.staged_restores.transition(admin_id, upload, State.RESTORE_CONFIRM.name, staged):
+            Path(staged.staging_path).unlink(missing_ok=True)
+            return
     counts = "\n".join(f"{name}: {count:,}" for name, count in staged.counts.items())
     await client.send_message(
         peer, texts.RESTORE_PREVIEW.format(version=staged.revision, counts=counts),
@@ -86,25 +81,57 @@ async def stage_restore(container: Container, client: TelegramClient, admin_id: 
 
 
 async def apply_restore(container: Container, client: TelegramClient, admin_id: int, staged: StagedRestore) -> None:
-    peer = await _admin_peer(container, admin_id)
-    if await container.broadcasts.has_running():
-        Path(staged.staging_path).unlink(missing_ok=True)
-        await client.send_message(peer, texts.RESTORE_BROADCAST_RUNNING, buttons=keyboards.ADMIN)
+    if not container.users.is_owner(admin_id):
         return
-    await container.maintenance.turn_on()
     safety: Path | None = None
-    try:
-        await asyncio.sleep(DRAIN_SECONDS)
-        safety = await container.backups.export_data(prefix="before-restore")
-        await container.restores.apply(staged)
-        await container.reset_after_restore()
-    except Exception:
-        log.exception("restore failed")
-        await client.send_message(peer, texts.RESTORE_FAILED, buttons=keyboards.ADMIN)
-        return
-    finally:
-        await container.maintenance.turn_off()
-        Path(staged.staging_path).unlink(missing_ok=True)
-    await container.conversations.set(admin_id, State.ADMIN_PANEL.name)
+    async with container.operations.restoration():
+        if await container.staged_restores.confirmed(admin_id) != staged:
+            return
+        peer = await _admin_peer(container, admin_id)
+        committed = False
+        remove_staging = False
+        try:
+            if await container.restores.applied(staged):
+                await finish_restore_reset(container)
+                remove_staging = True
+                return
+            if await container.broadcasts.has_running():
+                await client.send_message(peer, texts.RESTORE_BROADCAST_RUNNING, buttons=keyboards.ADMIN)
+                await container.staged_restores.clear_confirmed(admin_id)
+                remove_staging = True
+                return
+            # Durable before commit: a restarted worker completes the reset.
+            await container.maintenance.require_reset()
+            async def save_safety(connection):
+                nonlocal safety
+                safety = await container.backups.export_data(prefix="before-restore", connection=connection)
+
+            await container.restores.apply(staged, before_replace=save_safety)
+            committed = remove_staging = True
+            await finish_restore_reset(container)
+            await container.conversations.set(admin_id, State.ADMIN_PANEL.name)
+        except Exception:
+            log.exception("restore or restore cleanup failed")
+            if not committed:
+                # If commit returned an ambiguous error, leave the marker and
+                # request for the scheduler to reconcile from the SQL ledger.
+                known_applied = await container.restores.applied(staged)
+                if known_applied:
+                    committed = remove_staging = True
+                else:
+                    await container.staged_restores.clear_confirmed(admin_id)
+                    await container.maintenance.turn_off()
+                    remove_staging = True
+            message = texts.RESTORE_CLEANUP_PENDING if committed else texts.RESTORE_FAILED
+            await client.send_message(peer, message, buttons=keyboards.ADMIN)
+            return
+        finally:
+            if remove_staging:
+                Path(staged.staging_path).unlink(missing_ok=True)
     # The safety copy stays on the server even if sending it fails.
     await client.send_file(peer, safety, caption=texts.RESTORE_DONE, buttons=keyboards.ADMIN)
+
+
+async def finish_restore_reset(container: Container) -> None:
+    await container.reset_after_restore()
+    await container.maintenance.turn_off()

@@ -19,6 +19,19 @@ class LinkRepository(SqlRepository):
         row = await self._session.scalar(select(Link).where(Link.code == code).options(selectinload(Link.media)))
         return LinkDTO.model_validate(row) if row else None
 
+    async def current(self, code: str, cached: LinkDTO | None) -> LinkDTO | None:
+        if cached is None:
+            return await self.get_by_code(code)
+        row = await self._session.scalar(select(Link).where(Link.code == code))
+        if row is None:
+            return None
+        if row.id != cached.id or row.created_at != cached.created_at:
+            return await self.get_by_code(code)
+        return cached.model_copy(update={
+            "owner_id": row.owner_id, "password_hash": row.password_hash, "caption": row.caption,
+            "expires_at": row.expires_at, "max_downloads": row.max_downloads,
+        })
+
     async def count_owned(self, owner_id: int) -> int:
         return int(await self._session.scalar(
             select(func.count()).select_from(Link).where(Link.owner_id == owner_id)
@@ -128,7 +141,7 @@ class LinkRepository(SqlRepository):
             .join(Link, Link.id == LinkView.link_id)
             .where(LinkView.viewer_id == viewer_id)
             .group_by(Link.code)
-            .order_by(last_viewed.desc())
-            .offset(offset).limit(limit)
+            .order_by(last_viewed.desc(), Link.code)
+            .offset(min(max(offset, 0), max(0, (int(total or 0) - 1) // limit) * limit)).limit(limit)
         )
         return [UserAccessRow.model_validate(row, from_attributes=True) for row in rows], int(total or 0)

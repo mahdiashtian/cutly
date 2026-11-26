@@ -22,6 +22,8 @@ class BroadcastDTO(BaseDTO):
     succeeded: int
     failed: int
     status_message_id: int | None
+    started_at: datetime | None = None
+    created_at: datetime
 
 
 class Recipient(BaseDTO):

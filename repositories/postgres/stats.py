@@ -32,7 +32,7 @@ class StatsRepository(SqlRepository):
         broadcasts = select(
             func.count().label("broadcasts"),
             func.coalesce(func.sum(Broadcast.succeeded), 0).label("delivered"),
-            func.coalesce(func.sum(Broadcast.total), 0).label("attempted"),
+            func.coalesce(func.sum(Broadcast.succeeded + Broadcast.failed), 0).label("attempted"),
         ).where(Broadcast.status == BroadcastStatus.COMPLETED).subquery()
         views = select(func.count()).select_from(LinkView).where(LinkView.viewed_at >= day).scalar_subquery()
 

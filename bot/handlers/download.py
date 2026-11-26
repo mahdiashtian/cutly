@@ -1,6 +1,7 @@
 """Opening a share link: password, limits, delivery, auto-delete."""
 from __future__ import annotations
 
+import asyncio
 import logging
 
 from bot import keyboards, texts
@@ -31,7 +32,7 @@ def fit_caption(body: str, footer: str) -> str:
 
 async def open_link(ctx: Context, code: str) -> None:
     code = valid_code(code)
-    link = await ctx.app.container.links.get(code) if code else None
+    link = await ctx.app.container.links.current(code) if code else None
     if link is None:
         await ctx.reply(texts.LINK_NOT_FOUND, buttons=keyboards.MAIN)
         return
@@ -48,7 +49,7 @@ async def open_link(ctx: Context, code: str) -> None:
 @router.state(State.LINK_PASSWORD)
 async def link_password(ctx: Context) -> None:
     container = ctx.app.container
-    link = await container.links.get(ctx.data.get("code", ""))
+    link = await container.links.current(ctx.data.get("code", ""))
     if link is None:
         await ctx.go(State.IDLE)
         await ctx.reply(texts.LINK_NOT_FOUND, buttons=keyboards.MAIN)
@@ -75,23 +76,61 @@ async def deliver(ctx: Context, link: LinkDTO) -> None:
     eating into it.
     """
     app, links = ctx.app, ctx.app.container.links
-    count = await links.reserve_download(link)
-    if count is None:
-        await ctx.reply(texts.LINK_EXHAUSTED, buttons=keyboards.MAIN)
-        return
     settings = await app.container.settings_service.get()
     seconds = app.settings.delete_after_seconds
-    caption = fit_caption(
-        settings.caption_for(link.caption),
-        texts.DELIVERY_FOOTER.format(count=count, seconds=seconds, bot=app.username),
-    )
+    body = settings.caption_for(link.caption)
+    deliveries = app.container.deliveries
+    reservation = await deliveries.reserve(link, ctx.user_id)
+    if reservation is None:
+        await ctx.reply(texts.LINK_EXHAUSTED, buttons=keyboards.MAIN)
+        return
+    token, count = reservation
+
+    async def persist_batch(messages):
+        ids = [message.id for message in messages]
+        write = asyncio.create_task(deliveries.delivered(token, link, ids, seconds))
+        try:
+            await asyncio.shield(write)
+        except asyncio.CancelledError:
+            # Telegram already returned these IDs; let the SQL write settle.
+            try:
+                await write
+            except Exception:
+                await app.client.delete_messages(ctx.user_id, ids)
+                raise
+            raise
+        except Exception:
+            # SQL is unavailable after Telegram accepted the media. Attempt
+            # immediate cleanup while the IDs are still in memory.
+            await app.client.delete_messages(ctx.user_id, ids)
+            raise
+
+    uncertain = False
     try:
-        messages = await app.delivery.send(ctx.user_id, link, caption)
-    except Exception:
-        log.exception("delivery of %s failed", link.code)
-        await links.release_download(link)
+        caption = fit_caption(body, texts.DELIVERY_FOOTER.format(count=count, seconds=seconds, bot=app.username))
+        async with asyncio.timeout(300):
+            messages = await app.delivery.send(ctx.user_id, link, caption, on_sent=persist_batch)
+    except asyncio.CancelledError:
+        uncertain = True
+        raise
+    except TimeoutError:
+        uncertain = True
+        log.warning("delivery of %s timed out with an unknown outcome", link.code)
         await ctx.reply(texts.DELIVERY_FAILED, buttons=keyboards.MAIN)
         return
-    await links.record_view(link, ctx.user_id)
-    # Deleting later is the worker's job: it survives a bot restart, unlike a timer here.
-    await app.tasks.delete_messages_later(ctx.user_id, [message.id for message in messages], seconds)
+    except Exception:
+        log.exception("delivery of %s failed", link.code)
+        await ctx.reply(texts.DELIVERY_FAILED, buttons=keyboards.MAIN)
+        return
+    finally:
+        if not uncertain:
+            await deliveries.release(token)
+        await deliveries.finish(token, preserve_pending=uncertain)
+    try:
+        await app.tasks.delete_messages_later(ctx.user_id, [message.id for message in messages], seconds)
+    except Exception:
+        log.exception("could not publish fast deletion; SQL sweeper will retry")
+    try:
+        await links.record_view(link, ctx.user_id)
+    except Exception:
+        log.exception("could not record view for %s", link.code)

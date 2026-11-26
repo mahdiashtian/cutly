@@ -76,9 +76,14 @@ class MaintenanceFlag:
     async def is_on(self) -> bool:
         return bool(await self._redis.exists(keys.maintenance()))
 
-    async def turn_on(self, *, ttl_seconds: int = 3600) -> None:
-        # The TTL is a safety net: a crashed restore cannot lock the bot forever.
+    async def turn_on(self, *, ttl_seconds: int | None = 3600) -> None:
         await self._redis.set(keys.maintenance(), "1", ex=ttl_seconds)
+
+    async def require_reset(self) -> None:
+        await self._redis.set(keys.maintenance(), "reset")
+
+    async def reset_required(self) -> bool:
+        return await self._redis.get(keys.maintenance()) == "reset"
 
     async def turn_off(self) -> None:
         await self._redis.delete(keys.maintenance())

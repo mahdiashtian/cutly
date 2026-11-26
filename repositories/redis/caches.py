@@ -4,7 +4,7 @@ from __future__ import annotations
 from pydantic import TypeAdapter
 
 from repositories.redis import keys
-from repositories.redis.base import RedisCache
+from repositories.redis.base import NEGATIVE_MARKER, RedisCache
 from schemas.channel import ChannelDTO
 from schemas.link import LinkDTO
 from schemas.settings import BotSettingsDTO
@@ -23,6 +23,10 @@ class UserCache(RedisCache):
     async def set(self, user: UserDTO) -> None:
         await self._set_model(keys.user(user.id), user)
 
+    async def fill_user(self, user_id: int, version: str | None, user: UserDTO | None) -> None:
+        if user is not None:
+            await self.fill(keys.user(user_id), version, user.model_dump_json())
+
 
 class LinkCache(RedisCache):
     async def get(self, code: str) -> LinkDTO | None:
@@ -35,7 +39,11 @@ class LinkCache(RedisCache):
         await self._set_model(keys.link(code), None, ttl=NEGATIVE_TTL_SECONDS)
 
     async def invalidate(self, code: str) -> None:
-        await self._delete(keys.link(code))
+        await self._replace(keys.link(code), None)
+
+    async def fill_link(self, code: str, version: str | None, link: LinkDTO | None) -> None:
+        payload = NEGATIVE_MARKER if link is None else link.model_dump_json()
+        await self.fill(keys.link(code), version, payload, ttl=NEGATIVE_TTL_SECONDS if link is None else None)
 
 
 class ChannelCache(RedisCache):
@@ -45,6 +53,9 @@ class ChannelCache(RedisCache):
     async def set(self, channels: list[ChannelDTO]) -> None:
         await self._set_list(keys.mandatory_channels(), channels, _CHANNELS)
 
+    async def fill_channels(self, version: str | None, channels: list[ChannelDTO]) -> None:
+        await self.fill(keys.mandatory_channels(), version, _CHANNELS.dump_json(channels))
+
 
 class SettingsCache(RedisCache):
     async def get(self) -> BotSettingsDTO | None:
@@ -52,3 +63,6 @@ class SettingsCache(RedisCache):
 
     async def set(self, settings: BotSettingsDTO) -> None:
         await self._set_model(keys.settings(), settings)
+
+    async def fill_settings(self, version: str | None, settings: BotSettingsDTO) -> None:
+        await self.fill(keys.settings(), version, settings.model_dump_json())

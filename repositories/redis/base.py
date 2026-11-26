@@ -12,12 +12,13 @@ Read contract (the same as couplyo's):
 from __future__ import annotations
 
 import logging
+import uuid
 from collections.abc import Awaitable
 from typing import NoReturn, TypeVar
 
 from pydantic import TypeAdapter, ValidationError
 from redis.asyncio import Redis
-from redis.exceptions import ResponseError
+from redis.exceptions import ResponseError, WatchError
 
 from schemas.base import BaseDTO
 
@@ -69,7 +70,7 @@ class RedisCache:
 
     async def _set_model(self, key: str, value: BaseDTO | None, *, ttl: int | None = None) -> None:
         payload = NEGATIVE_MARKER if value is None else value.model_dump_json()
-        await self._redis.set(key, payload, ex=ttl or self._ttl)
+        await self._replace(key, payload, ttl=ttl)
 
     async def _get_list(self, key: str, adapter: TypeAdapter[list[T]]) -> list[T]:
         raw = await self._get_raw(key)
@@ -79,11 +80,45 @@ class RedisCache:
             self._invalid(key, "list")
 
     async def _set_list(self, key: str, items: list[T], adapter: TypeAdapter[list[T]]) -> None:
-        await self._redis.set(key, adapter.dump_json(items), ex=self._ttl)
+        await self._replace(key, adapter.dump_json(items))
 
-    async def _delete(self, *keys: str) -> None:
-        if keys:
-            await self._redis.delete(*keys)
+    async def _replace(self, key: str, value: str | bytes | None, *, ttl: int | None = None) -> str:
+        version = uuid.uuid4().hex
+        async with self._redis.pipeline() as pipe:
+            pipe.set(f"{key}:revision", version, ex=self._ttl)
+            if value is None:
+                pipe.delete(key)
+            else:
+                pipe.set(key, value, ex=ttl or self._ttl)
+            await pipe.execute()
+        return version
+
+    async def invalidate_key(self, key: str) -> str:
+        return await self._replace(key, None)
+
+    async def revision(self, key: str) -> str | None:
+        version_key = f"{key}:revision"
+        version = await self._redis.get(version_key)
+        if version is None:
+            version = uuid.uuid4().hex
+            if not await self._redis.set(version_key, version, nx=True, ex=self._ttl):
+                version = await self._redis.get(version_key)
+        return version
+
+    async def fill(self, key: str, version: str | None, payload: str | bytes, *, ttl: int | None = None) -> None:
+        if version is None:
+            return
+        async with self._redis.pipeline() as pipe:
+            try:
+                version_key = f"{key}:revision"
+                await pipe.watch(version_key, key)
+                if await pipe.get(version_key) != version:
+                    return
+                pipe.multi()
+                pipe.set(key, payload, ex=ttl or self._ttl)
+                await pipe.execute()
+            except WatchError:
+                return
 
 
 async def delete_matching(redis: Redis, pattern: str, *, batch: int = 500) -> int:

@@ -60,7 +60,7 @@ class UserRepository(SqlRepository):
         return None  # ALL and CHANNEL start from every user
 
     async def count_audience(self, audience: BroadcastAudience, now: datetime) -> int:
-        statement = select(func.count()).select_from(User)
+        statement = select(func.count()).select_from(User).where(User.created_at <= now)
         condition = self._audience_filter(audience, now)
         if condition is not None:
             statement = statement.where(condition)
@@ -69,7 +69,7 @@ class UserRepository(SqlRepository):
     async def audience_page(
         self, audience: BroadcastAudience, now: datetime, *, after_id: int | None, limit: int
     ) -> list[Recipient]:
-        statement = select(User.id, User.access_hash).order_by(User.id).limit(limit)
+        statement = select(User.id, User.access_hash).where(User.created_at <= now).order_by(User.id).limit(limit)
         condition = self._audience_filter(audience, now)
         if condition is not None:
             statement = statement.where(condition)

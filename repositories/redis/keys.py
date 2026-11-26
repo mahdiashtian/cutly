@@ -59,6 +59,10 @@ def upload_session_pattern() -> str:
     return f"{STATE_NAMESPACE}:upload:*"
 
 
+def upload_generation(user_id: int) -> str:
+    return f"{STATE_NAMESPACE}:upload:{user_id}:generation"
+
+
 def staged_restore(admin_id: int) -> str:
     return f"{STATE_NAMESPACE}:restore:{admin_id}"
 

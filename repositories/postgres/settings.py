@@ -23,3 +23,6 @@ class SettingsRepository(SqlRepository):
             update(BotSettings).where(BotSettings.id == SETTINGS_ROW_ID).values(**values)
         )
         return await self.get()
+
+    async def toggle_file_captions(self) -> BotSettingsDTO:
+        return await self.update(show_file_captions=~BotSettings.show_file_captions)

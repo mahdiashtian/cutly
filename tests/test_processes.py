@@ -1,6 +1,7 @@
 """``python main.py`` starts and stops the Celery processes."""
 from __future__ import annotations
 
+import asyncio
 import sys
 
 from tests.conftest import make_settings
@@ -24,6 +25,20 @@ async def test_group_starts_and_stops_its_processes():
     assert all(process.returncode is None for process in processes)
     await group.stop()
     assert all(process.returncode is not None for process in processes)
+
+
+async def test_group_restarts_failed_worker_and_can_stop_it():
+    group = ProcessGroup([ProcessSpec("worker", [sys.executable, "-c", "raise SystemExit(3)"])])
+    await group.start()
+    initial = group._running["worker"]
+    try:
+        async with asyncio.timeout(5):
+            while group._running["worker"] is initial:
+                await asyncio.sleep(0.05)
+        assert initial.returncode == 3
+    finally:
+        await group.stop()
+    assert group._running["worker"].returncode is not None
 
 
 async def test_empty_group_is_a_no_op():

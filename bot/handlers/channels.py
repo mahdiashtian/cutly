@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import re
 
+from telethon.tl.types import Channel, Chat
+
 from bot import keyboards, texts
 from bot.handlers.menus import join_menu
 from bot.keyboards import Btn
@@ -11,7 +13,8 @@ from bot.states import State
 from schemas.channel import chat_peer
 
 router = Router()
-_PUBLIC_REF = re.compile(r"@(\S+)")
+_PUBLIC_REF = re.compile(r"@([A-Za-z][A-Za-z0-9_]{2,31})")
+_INVITE = re.compile(r"https://t\.me/(?:\+|joinchat/)[A-Za-z0-9_-]{1,220}")
 
 
 @router.text(Btn.JOIN_PANEL, access=Access.ADMIN, states={State.ADMIN_PANEL})
@@ -45,6 +48,11 @@ async def add(ctx: Context) -> None:
     # lock every user out) and gives the title shown on the join button.
     try:
         entity = await ctx.app.client.get_entity(chat_peer(chat_ref))
+        if not isinstance(entity, (Channel, Chat)):
+            raise ValueError("not a channel or group")
+        permissions = await ctx.app.client.get_permissions(entity, "me")
+        if not (permissions.is_admin or permissions.is_creator):
+            raise ValueError("bot is not an administrator of this chat")
     except Exception:  # noqa: BLE001
         await ctx.reply(texts.CHANNEL_UNREACHABLE, buttons=keyboards.BACK)
         return
@@ -74,11 +82,15 @@ async def remove(ctx: Context) -> None:
 def parse_channel(text: str) -> tuple[str, str] | None:
     """``@public`` -> ``("public", "https://t.me/public")``;
     ``"<invite link>\\n<-100 id>"`` -> ``("-100…", "<invite link>")``."""
-    if match := _PUBLIC_REF.search(text):
-        name = match.group(1)
+    if match := _PUBLIC_REF.fullmatch(text.strip()):
+        name = match.group(1).lower()
         return name, f"https://t.me/{name}"
     parts = text.split()
     if len(parts) != 2:
         return None
     invite_link, chat_ref = parts
+    if not _INVITE.fullmatch(invite_link) or not re.fullmatch(r"-[1-9][0-9]{0,18}", chat_ref):
+        return None
+    if int(chat_ref) < -(2**63):
+        return None
     return chat_ref, invite_link

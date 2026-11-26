@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 
 from telethon.tl.custom import Message
 
@@ -20,8 +20,8 @@ router = Router()
 
 @router.text(Btn.UPLOAD)
 async def start_upload(ctx: Context) -> None:
-    await ctx.app.container.uploads.start(ctx.user_id)
-    await ctx.go(State.UPLOADING)
+    generation = await ctx.app.container.uploads.start(ctx.user_id)
+    await ctx.go(State.UPLOADING, generation=generation)
     await ctx.reply(texts.UPLOAD_START, buttons=keyboards.UPLOAD_SESSION)
 
 
@@ -47,7 +47,8 @@ async def _store(ctx: Context, messages: list[Message]) -> None:
         await ctx.reply(texts.UPLOAD_NO_STORAGE)
         return
     uploads, limit = app.container.uploads, app.settings.upload_max_files
-    if len(await uploads.items(ctx.user_id)) + len(refs) > limit:
+    generation = ctx.data.get("generation")
+    if len(await uploads.items(ctx.user_id, generation)) + len(refs) > limit:
         await ctx.reply(texts.UPLOAD_TOO_MANY.format(limit=limit), buttons=keyboards.UPLOAD_SESSION)
         return
     try:
@@ -57,12 +58,13 @@ async def _store(ctx: Context, messages: list[Message]) -> None:
         await ctx.reply(texts.UPLOAD_STORE_FAILED)
         return
     added = await uploads.add(
-        ctx.user_id, [ref.stored_as(copy.id) for ref, copy in zip(refs, forwarded, strict=True)], limit=limit
+        ctx.user_id, [ref.stored_as(copy.id) for ref, copy in zip(refs, forwarded, strict=True)],
+        limit=limit, generation=generation,
     )
     if added is None:  # a concurrent upload filled the session first
         await ctx.reply(texts.UPLOAD_TOO_MANY.format(limit=limit), buttons=keyboards.UPLOAD_SESSION)
         return
-    items = await uploads.items(ctx.user_id)
+    items = await uploads.items(ctx.user_id, generation)
     await ctx.reply(
         texts.UPLOAD_SAVED.format(count=len(items), size=texts.file_size(sum(i.size for i in items))),
         buttons=keyboards.UPLOAD_SESSION,
@@ -75,7 +77,7 @@ async def finish_upload(ctx: Context) -> None:
         await ctx.reply(texts.UPLOAD_EMPTY, buttons=keyboards.MAIN)
         await ctx.go(State.IDLE)
         return
-    await ctx.go(State.UPLOAD_LIMITS)
+    await ctx.go(State.UPLOAD_LIMITS, **ctx.data)
     await ctx.reply(texts.UPLOAD_ASK_LIMITS, buttons=keyboards.UPLOAD_LIMITS)
 
 
@@ -106,6 +108,9 @@ async def upload_limits(ctx: Context) -> None:
         days, downloads = _parse_limit(parts[0]), _parse_limit(parts[1])
         if days is None and downloads is None:
             raise ValueError("at least one limit is required")
+        if (days is not None and days > (datetime.max.replace(tzinfo=UTC) - utcnow()).days
+                or downloads is not None and downloads > 2**31 - 1):
+            raise ValueError("limit exceeds storage range")
     except ValueError:
         await ctx.reply(texts.UPLOAD_LIMITS_POSITIVE, buttons=keyboards.UPLOAD_LIMITS)
         return
@@ -123,7 +128,8 @@ def _parse_limit(part: str) -> int | None:
 
 async def _create_link(ctx: Context, *, days: int | None, downloads: int | None) -> None:
     app, uploads = ctx.app, ctx.app.container.uploads
-    items = await uploads.items(ctx.user_id)
+    generation = ctx.data.get("generation")
+    items = await uploads.items(ctx.user_id, generation)
     if not items:
         await ctx.reply(texts.UPLOAD_EMPTY, buttons=keyboards.MAIN)
         await ctx.go(State.IDLE)
@@ -133,14 +139,17 @@ async def _create_link(ctx: Context, *, days: int | None, downloads: int | None)
             ctx.user_id, items,
             expires_at=utcnow() + timedelta(days=days) if days else None,
             max_downloads=downloads,
+            upload_code=generation,
         )
     except Exception:
         log.exception("saving upload of user %s failed", ctx.user_id)
-        await ctx.reply(texts.UPLOAD_SAVE_FAILED, buttons=keyboards.MAIN)
+        await ctx.reply(texts.UPLOAD_SAVE_FAILED, buttons=keyboards.UPLOAD_LIMITS)
         return
-    finally:
-        await uploads.clear(ctx.user_id)
+    if generation:
+        await uploads.complete(ctx.user_id, generation)
+    else:
         await ctx.go(State.IDLE)
+        await uploads.clear(ctx.user_id)
     await ctx.reply(
         texts.UPLOAD_DONE.format(
             summary=texts.media_summary(count_types(items)),

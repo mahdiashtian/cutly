@@ -21,6 +21,7 @@ from worker.queue import BROADCAST_QUEUE, DEFAULT_QUEUE
 
 log = logging.getLogger(__name__)
 STOP_TIMEOUT_SECONDS = 10
+MAX_RESTART_DELAY = 30
 
 
 @dataclass(frozen=True)
@@ -57,16 +58,44 @@ class ProcessGroup:
             # Output is inherited, so every process logs to the same terminal.
             process = await asyncio.create_subprocess_exec(*spec.args)
             self._running[spec.name] = process
-            self._watchers.append(asyncio.create_task(self._watch(spec.name, process)))
+            self._watchers.append(asyncio.create_task(self._watch(spec, process)))
             log.info("started %s (pid %s)", spec.name, process.pid)
 
-    async def _watch(self, name: str, process: asyncio.subprocess.Process) -> None:
-        code = await process.wait()
-        if not self._stopping:
-            log.error("%s exited unexpectedly with code %s", name, code)
+    async def _watch(self, spec: ProcessSpec, process: asyncio.subprocess.Process) -> None:
+        delay = 1
+        while not self._stopping:
+            started = asyncio.get_running_loop().time()
+            code = await process.wait()
+            if self._stopping:
+                break
+            if asyncio.get_running_loop().time() - started >= 60:
+                delay = 1
+            log.error("%s exited with code %s; restarting in %ss", spec.name, code, delay)
+            while not self._stopping:
+                await asyncio.sleep(delay)
+                if self._stopping:
+                    return
+                delay = min(delay * 2, MAX_RESTART_DELAY)
+                spawn = asyncio.create_task(asyncio.create_subprocess_exec(*spec.args))
+                try:
+                    process = await asyncio.shield(spawn)
+                except asyncio.CancelledError:
+                    # A subprocess created during shutdown still needs a handle.
+                    with contextlib.suppress(OSError):
+                        self._running[spec.name] = await spawn
+                    raise
+                except OSError:
+                    log.exception("could not restart %s", spec.name)
+                    continue
+                self._running[spec.name] = process
+                break
 
     async def stop(self) -> None:
         self._stopping = True
+        # Allow an in-flight spawn to publish its handle before terminating it.
+        for watcher in self._watchers:
+            watcher.cancel()
+        await asyncio.gather(*self._watchers, return_exceptions=True)
         for process in self._running.values():
             if process.returncode is None:
                 with contextlib.suppress(ProcessLookupError):
@@ -79,5 +108,3 @@ class ProcessGroup:
                 with contextlib.suppress(ProcessLookupError):
                     process.kill()
                 await process.wait()
-        for watcher in self._watchers:
-            watcher.cancel()

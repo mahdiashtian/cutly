@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from repositories.postgres.unit_of_work import UnitOfWorkFactory
+from repositories.redis import keys
 from repositories.redis.caches import SettingsCache
 from schemas.settings import BotSettingsDTO
 from services.base import Service
@@ -12,11 +13,13 @@ class SettingsService(Service):
         self._cache = cache
 
     async def get(self) -> BotSettingsDTO:
-        return await self._cached(read_cache=self._cache.get, read_db=self._load,
-                                  write_cache=self._cache.set)
+        return await self._cached(
+            read_cache=self._cache.get, read_db=self._load, write_cache=self._cache.fill_settings,
+            read_version=lambda: self._cache.revision(keys.settings()),
+        )
 
     async def refresh_cache(self) -> None:
-        await self._safe(self._cache.set(await self._load()))
+        await self._refresh(self._cache, keys.settings(), self._load, self._cache.fill_settings)
 
     async def _load(self) -> BotSettingsDTO:
         async with self._uow() as uow:
@@ -26,11 +29,13 @@ class SettingsService(Service):
         return await self._update(global_caption=caption)
 
     async def toggle_file_captions(self) -> BotSettingsDTO:
-        current = await self.get()
-        return await self._update(show_file_captions=not current.show_file_captions)
+        async with self._uow() as uow:
+            settings = await uow.settings.toggle_file_captions()
+        await self.refresh_cache()
+        return settings
 
     async def _update(self, **values) -> BotSettingsDTO:
         async with self._uow() as uow:
             settings = await uow.settings.update(**values)
-        await self._safe(self._cache.set(settings))
+        await self.refresh_cache()
         return settings

@@ -5,6 +5,7 @@ import hashlib
 from sqlalchemy.exc import IntegrityError
 
 from repositories.postgres.unit_of_work import UnitOfWorkFactory
+from repositories.redis import keys
 from repositories.redis.caches import ChannelCache
 from schemas.channel import ChannelDTO
 from services.base import Service
@@ -19,8 +20,14 @@ class ChannelService(Service):
         self._cache = cache
 
     async def list(self) -> list[ChannelDTO]:
-        return await self._cached(read_cache=self._cache.get, read_db=self._load,
-                                  write_cache=self._cache.set)
+        return await self._cached(
+            read_cache=self._cache.get, read_db=self._load, write_cache=self._cache.fill_channels,
+            read_version=lambda: self._cache.revision(keys.mandatory_channels()),
+        )
+
+    async def current(self) -> list[ChannelDTO]:
+        """Authoritative set for access decisions, even during a cache outage."""
+        return await self._load()
 
     async def add(self, *, chat_ref: str, invite_link: str, title: str) -> bool:
         try:
@@ -48,7 +55,7 @@ class ChannelService(Service):
             return await uow.channels.list_all()
 
     async def refresh_cache(self) -> None:
-        await self._safe(self._cache.set(await self._load()))
+        await self._refresh(self._cache, keys.mandatory_channels(), self._load, self._cache.fill_channels)
 
     @staticmethod
     def fingerprint(channels: list[ChannelDTO]) -> str:

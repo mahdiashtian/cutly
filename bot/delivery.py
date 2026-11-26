@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Awaitable, Callable
 
 from telethon import TelegramClient
 from telethon.errors import FileReferenceEmptyError, FileReferenceExpiredError, FileReferenceInvalidError
@@ -26,8 +27,11 @@ class LinkDelivery:
         self._links = links
         self._storage_channel_id = storage_channel_id
 
-    async def send(self, chat_id: int, link: LinkDTO, caption: str) -> list[Message]:
-        """Photos and videos go out as albums (Telethon splits them into tens);
+    async def send(
+        self, chat_id: int, link: LinkDTO, caption: str, *,
+        on_sent: Callable[[list[Message]], Awaitable[None]] | None = None,
+    ) -> list[Message]:
+        """Photos and videos go out in groups of at most ten;
         other media types cannot share an album and are sent one by one.
 
         Every item carries the caption. One failing item does not stop the rest;
@@ -36,19 +40,29 @@ class LinkDelivery:
         groupable = [item for item in link.media if item.media_type.groups_in_album]
         singles = [item for item in link.media if not item.media_type.groups_in_album]
         sent: list[Message] = []
-        if len(groupable) > 1:
+        for offset in range(0, len(groupable), 10):
+            group = groupable[offset:offset + 10]
+            if len(group) == 1:
+                singles.extend(group)
+                continue
             try:
-                sent += await self._send(chat_id, link, groupable, caption)
+                batch = await self._send(chat_id, link, group, caption)
             except Exception:  # noqa: BLE001 - fall back to one-by-one below
                 log.warning("album send failed for %s; sending items one by one", link.code, exc_info=True)
-                singles = groupable + singles
-        else:
-            singles = groupable + singles
+                singles.extend(group)
+                continue
+            if on_sent:
+                await on_sent(batch)
+            sent.extend(batch)
         for item in sorted(singles, key=lambda media: media.position):
             try:
-                sent += await self._send(chat_id, link, [item], caption)
+                batch = await self._send(chat_id, link, [item], caption)
             except Exception:  # noqa: BLE001
                 log.warning("sending media %s of %s failed", item.id, link.code, exc_info=True)
+                continue
+            if on_sent:
+                await on_sent(batch)
+            sent.extend(batch)
         if not sent:
             raise DeliveryError(link.code)
         return sent

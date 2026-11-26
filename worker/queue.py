@@ -16,6 +16,8 @@ BROADCAST_QUEUE = "broadcasts"
 
 class TaskName:
     DELETE_MESSAGES = "cutly.delete_messages"
+    SWEEP_DELIVERIES = "cutly.sweep_deliveries"
+    RETRY_REPORTS = "cutly.retry_reports"
     RUN_BROADCAST = "cutly.run_broadcast"
     DISPATCH_BROADCASTS = "cutly.dispatch_broadcasts"
     DATA_BACKUP = "cutly.data_backup"
@@ -36,8 +38,8 @@ class TaskQueue:
     async def delete_messages_later(self, chat_id: int, message_ids: list[int], delay: int) -> None:
         await self._send(TaskName.DELETE_MESSAGES, chat_id, message_ids, countdown=delay)
 
-    async def run_broadcast(self, broadcast_id: int) -> None:
-        await self._send(TaskName.RUN_BROADCAST, broadcast_id)
+    async def run_broadcast(self, broadcast_id: int, created_at: str) -> None:
+        await self._send(TaskName.RUN_BROADCAST, broadcast_id, created_at)
 
     async def dispatch_broadcasts(self) -> None:
         await self._send(TaskName.DISPATCH_BROADCASTS)

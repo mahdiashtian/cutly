@@ -21,7 +21,7 @@ def create_celery(settings: Settings) -> Celery:
         task_default_queue=DEFAULT_QUEUE,
         # A broadcast can run for hours; its own queue keeps it from starving
         # the 30-second message deletions.
-        task_routes={TaskName.RUN_BROADCAST: {"queue": BROADCAST_QUEUE}},
+        task_routes={name: {"queue": BROADCAST_QUEUE} for name in (TaskName.RUN_BROADCAST, TaskName.RETRY_REPORTS)},
         task_ignore_result=True,
         # JSON only: a pickle payload smuggled into the broker can never be
         # deserialised into code.
@@ -34,6 +34,8 @@ def create_celery(settings: Settings) -> Celery:
         timezone="UTC",
         enable_utc=True,
         beat_schedule={
+            "sweep-deliveries": {"task": TaskName.SWEEP_DELIVERIES, "schedule": 10.0},
+            "retry-reports": {"task": TaskName.RETRY_REPORTS, "schedule": 300.0, "options": {"expires": 300}},
             # Durable scheduling: due/orphaned broadcasts live in SQL, Beat only
             # polls for them, so nothing scheduled is lost on a restart.
             "dispatch-broadcasts": {"task": TaskName.DISPATCH_BROADCASTS, "schedule": 60.0},

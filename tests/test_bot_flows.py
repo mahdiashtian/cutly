@@ -96,9 +96,10 @@ async def test_broadcast_draft_is_queued_for_the_worker(bot):
     await bot.say(ADMIN, Btn.AUDIENCE_ALL)
     assert await _state(bot.container, ADMIN) == State.BROADCAST_CONFIRM.name
     await bot.say(ADMIN, Btn.SEND_NOW)
-    name, broadcast_id = bot.queue.calls[-1]
+    name, broadcast_id, created_at = bot.queue.calls[-1]
     broadcast = await bot.container.broadcasts.get(broadcast_id)
     assert name == "run_broadcast" and broadcast.audience == "all" and broadcast.source_message_id == 1
+    assert broadcast.created_at.isoformat() == created_at
 
 
 async def test_maintenance_mode_blocks_messages(bot):

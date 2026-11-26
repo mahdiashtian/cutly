@@ -17,6 +17,7 @@ from redis.asyncio import Redis
 
 from core.config import Settings
 from db.engine import Database
+from db.operation_gate import OperationGate
 from db.redis import RedisClient
 from repositories.postgres.unit_of_work import UnitOfWork
 from repositories.redis import keys
@@ -29,6 +30,7 @@ from repositories.redis.uploads import UploadSessionStore
 from services.backup import BackupService
 from services.broadcasts import BroadcastService
 from services.channels import ChannelService
+from services.deliveries import DeliveryService
 from services.links import LinkService
 from services.restore import RestoreService
 from services.settings import SettingsService
@@ -52,6 +54,7 @@ class Container:
             pool_timeout=s.db_pool_timeout, pool_recycle=s.db_pool_recycle,
             command_timeout=s.db_command_timeout, echo=s.db_echo,
         )
+        self.operations = OperationGate(self.database.engine.url)
         cache_redis, state_redis = self._connect_redis()
         self.cache_redis, self.state_redis = cache_redis, state_redis
 
@@ -65,13 +68,17 @@ class Container:
             admin_master=s.admin_master,
         )
         self.links = LinkService(uow, LinkCache(cache_redis, ttl_seconds=ttl))
+        self.deliveries = DeliveryService(self.database)
         self.channels = ChannelService(uow, ChannelCache(cache_redis, ttl_seconds=ttl))
         self.settings_service = SettingsService(uow, SettingsCache(cache_redis, ttl_seconds=ttl))
         self.broadcasts = BroadcastService(uow)
         self.stats = StatsService(uow)
         self.backups = BackupService(self.database, s.backup_dir, pg_dump_path=s.pg_dump_path,
                                      pg_tool_timeout=s.pg_tool_timeout)
-        self.restores = RestoreService(self.database, s.backup_dir, max_bytes=s.restore_max_bytes)
+        self.restores = RestoreService(
+            self.database, s.backup_dir, max_bytes=s.restore_max_bytes,
+            pg_restore_path=s.pg_restore_path, pg_tool_timeout=s.pg_tool_timeout,
+        )
 
         # Cross-process state (state Redis: must never be evicted).
         self.conversations = ConversationStore(state_redis, ttl_seconds=s.conversation_ttl_seconds)
@@ -117,11 +124,13 @@ class Container:
             (self.cache_redis, keys.cache_pattern()),
             (self.state_redis, keys.conversation_pattern()),
             (self.state_redis, keys.upload_session_pattern()),
+            (self.state_redis, keys.staged_restore("*")),
         ):
             await delete_matching(redis, pattern)
         await self.warm_cache()
 
     async def shutdown(self) -> None:
+        await self.operations.close()
         for client in self._redis_clients:
             await client.close()
         self._redis_clients.clear()

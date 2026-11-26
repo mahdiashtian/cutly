@@ -7,6 +7,7 @@ in its own task, so a slow handler never delays other users.
 """
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 from collections.abc import Awaitable, Callable
@@ -35,6 +36,21 @@ class Dispatcher:
         self._app = app
         self._router = router
         self._membership = MembershipGuard(app.container, app.client)
+        self._users: dict[int, tuple[asyncio.Lock, int]] = {}
+
+    @contextlib.asynccontextmanager
+    async def _user_operation(self, user_id: int):
+        lock, readers = self._users.get(user_id, (asyncio.Lock(), 0))
+        self._users[user_id] = lock, readers + 1
+        try:
+            async with lock, self._app.container.operations.operation():
+                yield
+        finally:
+            _, readers = self._users[user_id]
+            if readers == 1:
+                del self._users[user_id]
+            else:
+                self._users[user_id] = lock, readers - 1
 
     def register(self) -> None:
         client = self._app.client
@@ -81,6 +97,10 @@ class Dispatcher:
             await self._safe_reply(event.sender_id, texts.UNEXPECTED_ERROR)
 
     async def _handle_message(self, event: events.NewMessage.Event) -> None:
+        async with self._user_operation(event.sender_id):
+            await self._dispatch_message(event)
+
+    async def _dispatch_message(self, event: events.NewMessage.Event) -> None:
         container, user_id = self._app.container, event.sender_id
         if await container.maintenance.is_on():
             await self._app.client.send_message(user_id, texts.MAINTENANCE)
@@ -109,6 +129,10 @@ class Dispatcher:
 
     # ---- albums ----
     async def _on_album(self, event: events.Album.Event) -> None:
+        async with self._user_operation(event.sender_id):
+            await self._dispatch_album(event)
+
+    async def _dispatch_album(self, event: events.Album.Event) -> None:
         try:
             container, user_id = self._app.container, event.sender_id
             if await container.maintenance.is_on():
@@ -127,6 +151,10 @@ class Dispatcher:
 
     # ---- inline buttons ----
     async def _on_callback(self, event: events.CallbackQuery.Event) -> None:
+        async with self._user_operation(event.sender_id):
+            await self._dispatch_callback(event)
+
+    async def _dispatch_callback(self, event: events.CallbackQuery.Event) -> None:
         try:
             user_id = event.sender_id
             prefix, *args = event.data.decode(errors="replace").split(":")

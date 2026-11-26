@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from core.config import get_settings
 from db import models  # noqa: F401  (registers the tables)
 from db.base import Base
+from db.migrations import bridge_legacy
 
 config = context.config
 if config.config_file_name and not config.attributes.get("connection"):
@@ -26,6 +27,11 @@ def run_migrations(connection: Connection) -> None:
     context.configure(connection=connection, target_metadata=Base.metadata,
                       render_as_batch=connection.dialect.name == "sqlite")
     with context.begin_transaction():
+        if connection.dialect.name == "postgresql":
+            connection.exec_driver_sql("SELECT pg_advisory_xact_lock(1957685302)")
+        if connection.dialect.name == "sqlite" and not connection.connection.driver_connection.in_transaction:
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
+        bridge_legacy(connection)
         context.run_migrations()
 
 

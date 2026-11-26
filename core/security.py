@@ -37,12 +37,16 @@ def hash_password(password: str) -> str:
 def verify_password(password: str, encoded: str) -> bool:
     try:
         prefix, n, r, p, salt, digest = encoded.split("$")
-        if prefix != _PREFIX:
+        if (prefix, n, r, p) != (_PREFIX, str(_SCRYPT_N), str(_SCRYPT_R), str(_SCRYPT_P)):
             return False
-        actual = _scrypt(password, base64.b64decode(salt), int(n), int(r), int(p))
+        salt_bytes = base64.b64decode(salt, validate=True)
+        digest_bytes = base64.b64decode(digest, validate=True)
+        if len(salt_bytes) != 16 or len(digest_bytes) != 32:
+            return False
+        actual = _scrypt(password, salt_bytes, _SCRYPT_N, _SCRYPT_R, _SCRYPT_P)
     except (ValueError, TypeError):
         return False
-    return hmac.compare_digest(actual, base64.b64decode(digest))
+    return hmac.compare_digest(actual, digest_bytes)
 
 
 def _scrypt(password: str, salt: bytes, n: int, r: int, p: int) -> bytes:

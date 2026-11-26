@@ -6,6 +6,7 @@ survives restarts and can be read by the worker.
 """
 from __future__ import annotations
 
+import logging
 from datetime import datetime
 
 from bot import keyboards, texts
@@ -15,9 +16,11 @@ from bot.router import Access, Context, Router
 from bot.states import State
 from core.clock import parse_local, utcnow
 from core.enums import BroadcastAudience, BroadcastMode
+from schemas.broadcast import BroadcastDTO
 from schemas.channel import chat_peer
 
 router = Router()
+log = logging.getLogger(__name__)
 _AUDIENCES = {
     Btn.AUDIENCE_ALL: BroadcastAudience.ALL,
     Btn.AUDIENCE_NEW: BroadcastAudience.NEW,
@@ -93,7 +96,11 @@ async def send_now(ctx: Context) -> None:
     broadcasts = ctx.app.container.broadcasts
     busy = await broadcasts.has_running()
     created = await _create(ctx, scheduled_at=None)
-    await ctx.app.tasks.run_broadcast(created)
+    try:
+        await ctx.app.tasks.run_broadcast(created.id, created.created_at.isoformat())
+    except Exception:
+        # The SQL row is already queued. Beat will publish it.
+        log.exception("initial broadcast enqueue failed")
     await ctx.reply(texts.BROADCAST_QUEUED_BUSY if busy else texts.BROADCAST_QUEUED)
     await admin_menu(ctx)
 
@@ -128,8 +135,8 @@ async def cancel(ctx: Context) -> None:
                     buttons=keyboards.ADMIN)
 
 
-async def _create(ctx: Context, *, scheduled_at: datetime | None) -> int:
-    broadcast = await ctx.app.container.broadcasts.create(
+async def _create(ctx: Context, *, scheduled_at: datetime | None) -> BroadcastDTO:
+    return await ctx.app.container.broadcasts.create(
         admin_id=ctx.user_id,
         mode=BroadcastMode(ctx.data["mode"]),
         audience=BroadcastAudience(ctx.data["audience"]),
@@ -138,4 +145,3 @@ async def _create(ctx: Context, *, scheduled_at: datetime | None) -> int:
         source_message_id=ctx.data["message_id"],
         scheduled_at=scheduled_at,
     )
-    return broadcast.id

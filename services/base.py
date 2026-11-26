@@ -8,7 +8,7 @@ from typing import TypeVar
 from redis.exceptions import RedisError
 
 from repositories.postgres.unit_of_work import UnitOfWorkFactory
-from repositories.redis.base import CacheMiss
+from repositories.redis.base import CacheMiss, RedisCache
 
 R = TypeVar("R")
 
@@ -29,7 +29,8 @@ class Service:
         *,
         read_cache: Callable[[], Awaitable[R]],
         read_db: Callable[[], Awaitable[R]],
-        write_cache: Callable[[R], Awaitable[None]],
+        read_version: Callable[[], Awaitable[str | None]],
+        write_cache: Callable[[str | None, R], Awaitable[None]],
     ) -> R:
         try:
             return await read_cache()
@@ -38,8 +39,12 @@ class Service:
         except RedisError:
             self._log.warning("cache read failed; using the database", exc_info=True)
             return await read_db()
+        try:
+            version = await read_version()
+        except RedisError:
+            return await read_db()
         value = await read_db()
-        await self._safe(write_cache(value))
+        await self._safe(write_cache(version, value))
         return value
 
     async def _safe(self, operation: Awaitable[None]) -> None:
@@ -47,3 +52,13 @@ class Service:
             await operation
         except RedisError:
             self._log.warning("cache write failed; ignoring", exc_info=True)
+
+    async def _refresh(
+        self, cache: RedisCache, key: str, load: Callable[[], Awaitable[R]],
+        publish: Callable[[str, R], Awaitable[None]],
+    ) -> None:
+        try:
+            version = await cache.invalidate_key(key)
+            await publish(version, await load())
+        except RedisError:
+            self._log.warning("cache refresh failed", exc_info=True)

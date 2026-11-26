@@ -44,7 +44,7 @@ async def caption_menu(ctx: Context) -> None:
 
 
 async def upload_menu(ctx: Context) -> None:
-    await ctx.go(State.UPLOADING)
+    await ctx.go(State.UPLOADING, **ctx.data)
     await ctx.reply(texts.UPLOAD_STILL_OPEN, buttons=keyboards.UPLOAD_SESSION)
 
 

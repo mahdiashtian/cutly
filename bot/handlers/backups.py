@@ -1,6 +1,7 @@
 """Admin: backups and restore. The heavy lifting happens in the worker."""
 from __future__ import annotations
 
+import logging
 import uuid
 from pathlib import Path
 
@@ -10,6 +11,7 @@ from bot.router import Access, Context, Router
 from bot.states import State
 
 router = Router()
+log = logging.getLogger(__name__)
 PANEL = {State.ADMIN_PANEL}
 RESTORE_STATES = frozenset({State.RESTORE_UPLOAD, State.RESTORE_WAITING, State.RESTORE_CONFIRM})
 
@@ -28,6 +30,9 @@ async def data_backup(ctx: Context) -> None:
 
 @router.text(Btn.RESTORE, access=Access.OWNER, states=PANEL)
 async def ask_restore(ctx: Context) -> None:
+    if await ctx.app.container.staged_restores.confirmed(ctx.user_id):
+        await ctx.reply(texts.RESTORE_RUNNING, buttons=keyboards.ADMIN)
+        return
     await discard_staged_restore(ctx)
     await ctx.go(State.RESTORE_UPLOAD)
     await ctx.reply(texts.ASK_RESTORE_FILE, buttons=keyboards.BACK)
@@ -45,25 +50,42 @@ async def receive_backup(ctx: Context) -> None:
         return
     settings.backup_dir.mkdir(parents=True, exist_ok=True)
     path = (settings.backup_dir / f"upload-{uuid.uuid4().hex}.backup").resolve()
-    await ctx.app.client.download_media(ctx.message, file=str(path))  # async, never blocks the loop
-    await ctx.go(State.RESTORE_WAITING)
+    try:
+        downloaded = await ctx.app.client.download_media(ctx.message, file=str(path))
+        if not downloaded or not path.is_file() or path.stat().st_size > settings.restore_max_bytes:
+            raise OSError("backup document was not downloaded within its size limit")
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+    await ctx.go(State.RESTORE_WAITING, upload=str(path))
+    try:
+        await ctx.app.tasks.stage_restore(ctx.user_id, str(path))
+    except Exception:
+        await ctx.go(State.RESTORE_UPLOAD)
+        path.unlink(missing_ok=True)
+        raise
     await ctx.reply(texts.RESTORE_CHECKING, buttons=keyboards.BACK)
-    await ctx.app.tasks.stage_restore(ctx.user_id, str(path))
 
 
 @router.text(Btn.CONFIRM_RESTORE, access=Access.OWNER, states={State.RESTORE_CONFIRM})
 async def confirm_restore(ctx: Context) -> None:
     container = ctx.app.container
-    staged = await container.staged_restores.pop(ctx.user_id)
-    await ctx.go(State.ADMIN_PANEL)
+    staged = await container.staged_restores.get(ctx.user_id)
     if staged is None:
+        await ctx.go(State.ADMIN_PANEL)
         await ctx.reply(texts.RESTORE_EXPIRED, buttons=keyboards.ADMIN)
         return
     if await container.broadcasts.has_running():
-        Path(staged.staging_path).unlink(missing_ok=True)
         await ctx.reply(texts.RESTORE_BROADCAST_RUNNING, buttons=keyboards.ADMIN)
         return
-    await ctx.app.tasks.apply_restore(ctx.user_id, staged.model_dump_json())
+    if not await container.staged_restores.confirm(ctx.user_id, staged):
+        await ctx.reply(texts.RESTORE_RUNNING, buttons=keyboards.ADMIN)
+        return
+    try:
+        await ctx.app.tasks.apply_restore(ctx.user_id, staged.model_dump_json())
+    except Exception:
+        log.exception("initial restore notification to broker failed; scheduler will retry")
+    await ctx.go(State.ADMIN_PANEL)
     await ctx.reply(texts.RESTORE_RUNNING, buttons=keyboards.ADMIN)
 
 

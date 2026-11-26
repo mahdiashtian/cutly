@@ -26,7 +26,7 @@ class MembershipGuard:
         command, so a positive answer is cached briefly. Any error counts as
         "not a member": an unreachable channel can never be bypassed.
         """
-        channels = await self._container.channels.list()
+        channels = await self._container.channels.current()
         if not channels:
             return []
         fingerprint = self._container.channels.fingerprint(channels)
@@ -48,13 +48,22 @@ class MembershipGuard:
 
     async def _is_member(self, channel: ChannelDTO, user_id: int) -> bool:
         try:
-            await self._client.get_permissions(channel.peer, user_id)
-            return True
+            permissions = await self._client.get_permissions(channel.peer, user_id)
+            return is_present(permissions)
         except errors.UserNotParticipantError:
             return False
         except Exception as error:  # noqa: BLE001 - fail closed on any other error
             log.warning("membership check failed for %s: %s", channel.chat_ref, error)
             return False
+
+
+def is_present(permissions) -> bool:
+    participant = getattr(permissions, "participant", None)
+    return not (
+        getattr(permissions, "has_left", False)
+        or getattr(participant, "left", False)
+        or getattr(getattr(participant, "banned_rights", None), "view_messages", False)
+    )
 
 
 def join_buttons(missing: list[ChannelDTO], bot_username: str, start_payload: str = "") -> list:
