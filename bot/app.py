@@ -24,9 +24,7 @@ class BotApp:
     storage: StorageChannel = field(init=False)
 
     def __post_init__(self) -> None:
-        self.storage = StorageChannel(
-            self.client, self.settings.storage_channel_id, self.settings.storage_channel_username,
-        )
+        self.storage = StorageChannel(self.client, self.settings.storage_channel_id)
         self.delivery = LinkDelivery(self.client, self.container.links, storage=self.storage)
 
     @property

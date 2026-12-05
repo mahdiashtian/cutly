@@ -16,7 +16,7 @@ each decision are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 Requirements: Python 3.11+ and Docker.
 
 ```bash
-cp .env.example .env          # fill in API_ID, API_HASH, BOT_TOKEN, ADMIN_MASTER, STORAGE_CHANNEL_ID
+cp .env.example .env          # fill in API_ID, API_HASH, BOT_TOKEN and ADMIN_MASTER
 docker compose up -d          # PostgreSQL + Redis (cache) + Redis (state)
 python -m venv .venv && . .venv/bin/activate      # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
@@ -26,12 +26,12 @@ python main.py
 `python main.py` upgrades the database schema, starts the Celery worker and beat
 processes, and runs the bot; Ctrl+C stops all of them.
 
-Add the bot as an administrator of the storage channel and grant it permission
-to post. Set `STORAGE_CHANNEL_ID` to that channel's real marked ID (including
-the negative `-100…` prefix). For a public channel, you can also set
-`STORAGE_CHANNEL_USERNAME=@your_channel`. If both settings are present, they
-must point to the same channel. To configure a public channel by username alone,
-leave `STORAGE_CHANNEL_ID=0`.
+Storage copies are optional. To enable them, set `STORAGE_CHANNEL_ID` to the
+channel's real marked ID (including the negative `-100…` prefix) and grant the
+bot permission to post. With an unset, empty or zero value, uploads and share
+links work without posting to a channel. If forwarding fails, the bot logs the
+failure and continues the upload. A file saved without a channel copy has no
+channel source to refresh its Telegram reference if it expires.
 
 If Telethon cannot resolve a private channel from its ID, post a new message in
 that channel while the bot is running so its session can see the channel. Keep

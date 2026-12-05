@@ -5,23 +5,25 @@ import pytest
 from telethon.errors import ChannelPrivateError, ChatWriteForbiddenError, FileReferenceExpiredError
 from telethon.tl.types import Document, DocumentAttributeAnimated, InputPeerChannel, MessageMediaDocument
 
-from bot import texts
+from bot.app import BotApp
+from bot.delivery import DeliveryError
 from bot.keyboards import Btn
 from bot.media import extract_media
 from bot.storage import StorageChannel, StorageChannelError
-from core.config import STORAGE_CHANNEL_EXAMPLE_ID
+from core.config import STORAGE_CHANNEL_EXAMPLE_ID, Settings
 from core.enums import MediaType
 from tests.conftest import ADMIN, OWNER, VIEWER, FakeEvent, media, message
 
 CHANNEL_ID = -1005000000000
 
 
-async def test_sample_id_is_reported_without_attempting_to_forward(bot):
+async def test_sample_id_skips_forwarding_without_blocking_upload(bot, caplog):
     bot.app.storage = StorageChannel(bot.client, STORAGE_CHANNEL_EXAMPLE_ID)
     await bot.say(ADMIN, Btn.UPLOAD)
-    assert await bot.say(ADMIN, media="photo") == texts.UPLOAD_STORAGE_ADMIN
+    assert (await bot.say(ADMIN, media="photo")).startswith("✅")
     assert not bot.client.forwarded
-    assert not await bot.container.uploads.items(ADMIN)
+    assert (await bot.container.uploads.items(ADMIN))[0].storage_message_id == 0
+    assert "still has the sample value" in caplog.text
 
 
 async def test_private_channel_is_retried_after_resolution_failure():
@@ -35,12 +37,44 @@ async def test_private_channel_is_retried_after_resolution_failure():
     assert resolver.await_count == 2
 
 
-async def test_public_username_must_match_configured_id():
+async def test_resolved_peer_must_match_configured_id():
     resolver = AsyncMock(return_value=InputPeerChannel(5000000001, 99))
-    storage = StorageChannel(SimpleNamespace(get_input_entity=resolver), CHANNEL_ID, "@cutly_storage")
-    with pytest.raises(StorageChannelError, match="different channel"):
+    storage = StorageChannel(SimpleNamespace(get_input_entity=resolver), CHANNEL_ID)
+    with pytest.raises(StorageChannelError, match="different peer"):
         await storage.peer()
-    resolver.assert_awaited_once_with("@cutly_storage")
+    resolver.assert_awaited_once_with(CHANNEL_ID)
+
+
+@pytest.mark.parametrize("env_value", [None, "", "0"])
+def test_missing_blank_and_zero_storage_settings_are_disabled(monkeypatch, env_value):
+    if env_value is None:
+        monkeypatch.delenv("STORAGE_CHANNEL_ID", raising=False)
+    else:
+        monkeypatch.setenv("STORAGE_CHANNEL_ID", env_value)
+    assert Settings(_env_file=None).storage_channel_id == 0
+
+
+async def test_no_storage_channel_still_creates_a_downloadable_link(bot, monkeypatch, caplog):
+    bot.container.settings.storage_channel_id = 0
+    app = BotApp(bot.container, bot.client, bot.queue, username=bot.app.username)
+    monkeypatch.setattr(bot.dispatcher, "_app", app)
+    resolver = AsyncMock(side_effect=AssertionError("storage lookup for disabled channel"))
+    forward = AsyncMock(side_effect=AssertionError("forward to disabled channel"))
+    monkeypatch.setattr(bot.client, "get_input_entity", resolver)
+    monkeypatch.setattr(bot.client, "forward_messages", forward)
+
+    await bot.say(OWNER, Btn.UPLOAD)
+    assert (await bot.say(OWNER, media="photo")).startswith("✅")
+    await bot.say(OWNER, Btn.FINISH_UPLOAD)
+    confirmation = await bot.say(OWNER, Btn.NO_LIMIT)
+    code = confirmation.split("start=get_")[1].split()[0]
+    link = await bot.container.links.get(code)
+    assert link.media[0].storage_message_id == 0
+    await bot.say(VIEWER, f"/start get_{code}")
+    assert any(sent.chat_id == VIEWER and sent.file for sent in bot.client.sent)
+    assert "storage channel" not in caplog.text
+    resolver.assert_not_awaited()
+    forward.assert_not_awaited()
 
 
 async def test_uploading_gif_uses_resolved_entity_and_keeps_animation_type(bot, monkeypatch):
@@ -70,8 +104,12 @@ async def test_storage_permission_failure_keeps_upload_session(bot, monkeypatch,
     await bot.say(OWNER, Btn.UPLOAD)
     await bot.say(OWNER, media="photo")
     monkeypatch.setattr(bot.client, "forward_messages", AsyncMock(side_effect=error(request=None)))
-    assert await bot.say(OWNER, media="photo") == texts.UPLOAD_STORAGE_UNAVAILABLE
-    assert len(await bot.container.uploads.items(OWNER)) == 1
+    reply = await bot.say(OWNER, media="photo")
+    assert reply.startswith("✅")
+    items = await bot.container.uploads.items(OWNER)
+    assert len(items) == 2
+    assert items[0].storage_message_id > 0
+    assert items[1].storage_message_id == 0
 
 
 async def test_expired_reference_uses_same_resolved_storage_peer(bot, monkeypatch):
@@ -91,3 +129,15 @@ async def test_expired_reference_uses_same_resolved_storage_peer(bot, monkeypatc
     assert sent[0].file.file_reference == b"fresh"
     fetch.assert_awaited_once_with(peer, ids=[item.storage_message_id])
     resolver.assert_awaited_once_with(CHANNEL_ID)
+
+
+async def test_expired_reference_without_channel_copy_is_not_looked_up(bot, monkeypatch):
+    await bot.container.users.ensure(OWNER)
+    item = media(MediaType.ANIMATION).model_copy(update={"storage_message_id": 0})
+    link = await bot.container.links.create(OWNER, [item], expires_at=None, max_downloads=None)
+    bot.client.fail_for[VIEWER] = FileReferenceExpiredError(request=None)
+    fetch = AsyncMock(side_effect=AssertionError("lookup for a nonexistent copy"))
+    monkeypatch.setattr(bot.client, "get_messages", fetch)
+    with pytest.raises(DeliveryError):
+        await bot.app.delivery.send(VIEWER, link, "caption")
+    fetch.assert_not_awaited()

@@ -80,7 +80,7 @@ class LinkMedia(Base):
     tg_file_id: Mapped[int] = mapped_column(BigInteger)
     tg_access_hash: Mapped[int] = mapped_column(BigInteger)
     tg_file_reference: Mapped[bytes] = mapped_column(LargeBinary)
-    # The copy in the storage channel, used to refresh an expired file reference.
+    # The copy used for refresh, or zero when no copy was made.
     storage_message_id: Mapped[int] = mapped_column(BigInteger)
 
     link: Mapped[Link] = relationship(back_populates="media")

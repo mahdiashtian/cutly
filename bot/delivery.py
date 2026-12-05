@@ -82,7 +82,11 @@ class LinkDelivery:
         return list(await self._client.send_file(chat_id, media, caption=[caption] * len(media)))
 
     async def _refresh(self, link: LinkDTO, items: list[MediaDTO]) -> list[MediaDTO]:
+        if any(not item.storage_message_id for item in items):
+            raise DeliveryError("media has no storage channel copy")
         peer = await self._storage.peer()
+        if peer is None:
+            raise DeliveryError("storage channel is not configured")
         try:
             messages = await self._client.get_messages(peer, ids=[item.storage_message_id for item in items])
         except STORAGE_PEER_ERRORS:

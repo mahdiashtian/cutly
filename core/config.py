@@ -33,10 +33,8 @@ class Settings(BaseSettings):
     session_string: str = ""
     # The owner: always an admin, never stored in (or removable from) the database.
     admin_master: int | None = None
-    # Private channel every upload is forwarded to; it keeps a durable copy so an
-    # expired Telegram file reference can be refreshed.
+    # Optional copy of each upload, used to refresh expired Telegram references.
     storage_channel_id: int = 0
-    storage_channel_username: str = ""
 
     # ---- PostgreSQL ----
     db_url: str = "postgresql+asyncpg://cutly:cutly@127.0.0.1:25432/cutly"
@@ -99,6 +97,11 @@ class Settings(BaseSettings):
     pg_dump_path: str = ""
     pg_restore_path: str = ""
     pg_tool_timeout: int = Field(900, gt=0)
+
+    @field_validator("storage_channel_id", mode="before")
+    @classmethod
+    def empty_storage_channel_id(cls, value: object) -> object:
+        return 0 if isinstance(value, str) and not value.strip() else value
 
     @field_validator("timezone")
     @classmethod

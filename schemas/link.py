@@ -16,7 +16,7 @@ class MediaItem(BaseDTO):
     tg_file_id: int
     tg_access_hash: int
     tg_file_reference: bytes
-    storage_message_id: int
+    storage_message_id: int  # Zero when there is no channel copy.
 
 
 class MediaDTO(MediaItem):
